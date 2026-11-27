@@ -1,0 +1,34 @@
+const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), querystring = require('querystring');
+const PORT = process.env.PORT || 3000, SECRET = process.env.SESSION_SECRET || 'replace-this-before-production';
+const DB = path.join(__dirname, 'data.json'), PUB = path.join(__dirname, 'public');
+const demoUser = process.env.DEMO_USERNAME || 'Romefitnessgym', demoPassword = process.env.DEMO_PASSWORD || 'Romefitness2026';
+const adminUser = process.env.ADMIN_USERNAME || 'rome-admin', adminPassword = process.env.ADMIN_PASSWORD || 'ChangeThisAdminPassword2026!';
+const sessions = new Map();
+const id = prefix => `${prefix}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+// Store salt before the digest; this helper avoids ever persisting a plaintext password.
+function makeHash(password){ const salt=crypto.randomBytes(16).toString('hex'); return new Promise((ok,bad)=>crypto.scrypt(password,salt,64,(e,key)=>e?bad(e):ok(`${salt}:${key.toString('hex')}`))); }
+function valid(password, encoded){ const [salt,digest]=encoded.split(':'); return new Promise(r=>crypto.scrypt(password,salt,64,(e,k)=>r(!e && crypto.timingSafeEqual(Buffer.from(digest,'hex'),k)))); }
+async function load(){ if(fs.existsSync(DB)) return JSON.parse(fs.readFileSync(DB)); const d={users:[],plans:[],attendance:[],workouts:[],schedules:[],announcements:[],notifications:[]}; d.users.push({id:id('MBR'),username:demoUser,email:'demo@romefitnessgym.com',name:'Rome Fitness Member',session:'Morning',role:'member',status:'Pending Membership Confirmation',createdAt:new Date().toISOString(),password:await makeHash(demoPassword)}); d.users.push({id:id('ADM'),username:adminUser,email:'admin@romefitnessgym.com',name:'Rome Administrator',role:'admin',status:'Active',createdAt:new Date().toISOString(),password:await makeHash(adminPassword)}); save(d); return d; }
+let db; const save= d=>fs.writeFileSync(DB,JSON.stringify(d,null,2));
+function parseCookie(req){ return Object.fromEntries((req.headers.cookie||'').split(';').filter(Boolean).map(x=>x.trim().split('='))); }
+function current(req){ const t=parseCookie(req).rome_session, s=t&&sessions.get(t); return s&&db.users.find(u=>u.id===s.userId); }
+function send(res,status,data,type='application/json'){res.writeHead(status,{'Content-Type':type,'Cache-Control':'no-store'});res.end(type==='application/json'?JSON.stringify(data):data);}
+function body(req){return new Promise(resolve=>{let b='';req.on('data',x=>b+=x);req.on('end',()=>{try{resolve(JSON.parse(b||'{}'))}catch{resolve(querystring.parse(b))}})})}
+function auth(req,res,role){const u=current(req); if(!u || role&&u.role!==role){send(res,401,{error:'Please sign in with the required account.'});return null} return u;}
+function page(req,res){ const html=fs.readFileSync(path.join(PUB,'index.html'),'utf8'); send(res,200,html,'text/html'); }
+const server=http.createServer(async(req,res)=>{const url=new URL(req.url,`http://${req.headers.host}`), p=url.pathname;
+ if(p.startsWith('/assets/')){const f=path.join(PUB,p); if(fs.existsSync(f))return send(res,200,fs.readFileSync(f),p.endsWith('.css')?'text/css':'application/javascript');return send(res,404,{error:'Not found'})}
+ if(p==='/api/me'){const u=current(req); return send(res,200,{user:u&&publicUser(u)});}
+ if(p==='/api/register'&&req.method==='POST'){const x=await body(req), email=String(x.email||'').trim().toLowerCase(); if(!x.name||!/^\S+@\S+\.\S+$/.test(email)||!['Morning','Evening'].includes(x.session)||String(x.password||'').length<8)return send(res,400,{error:'Complete all fields: use a valid email and an 8+ character password.'}); if(x.password!==x.confirm)return send(res,400,{error:'Passwords do not match.'}); if(db.users.some(u=>u.email===email))return send(res,409,{error:'An account already uses that email.'}); const u={id:id('MBR'),username:email.split('@')[0],email,name:String(x.name).trim(),session:x.session,role:'member',status:'Pending Membership Confirmation',createdAt:new Date().toISOString(),password:await makeHash(x.password)};db.users.push(u);save(db);return login(res,u);}
+ if(p==='/api/login'&&req.method==='POST'){const x=await body(req), key=String(x.identity||'').toLowerCase(),u=db.users.find(q=>q.email===key||q.username.toLowerCase()===key);if(!u||!await valid(x.password||'',u.password))return send(res,401,{error:'Incorrect username/email or password.'});return login(res,u);}
+ if(p==='/api/logout'&&req.method==='POST'){const t=parseCookie(req).rome_session;sessions.delete(t);res.writeHead(204,{'Set-Cookie':'rome_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'});return res.end()}
+ if(p==='/api/profile'&&req.method==='PATCH'){const u=auth(req,res);if(!u)return;const x=await body(req);if(x.name)u.name=String(x.name).trim();if(['Morning','Evening'].includes(x.session))u.session=x.session;if(x.password){if(String(x.password).length<8)return send(res,400,{error:'New password must be 8+ characters.'});u.password=await makeHash(x.password)}save(db);return send(res,200,{user:publicUser(u),message:'Profile saved.'})}
+ if(p==='/api/admin/members'){if(!auth(req,res,'admin'))return;return send(res,200,{members:db.users.filter(u=>u.role==='member').map(publicUser)})}
+ if(p.startsWith('/api/admin/member/')&&p.endsWith('/approve')&&req.method==='POST'){if(!auth(req,res,'admin'))return;const u=db.users.find(x=>x.id===p.split('/')[4]);if(!u)return send(res,404,{error:'Member not found.'});u.status='Active';save(db);return send(res,200,{message:'Membership approved.'})}
+ if(p==='/api/admin/summary'){if(!auth(req,res,'admin'))return;const m=db.users.filter(u=>u.role==='member');return send(res,200,{total:m.length,active:m.filter(x=>x.status==='Active').length,pending:m.filter(x=>x.status.includes('Pending')).length,morning:m.filter(x=>x.session==='Morning').length,evening:m.filter(x=>x.session==='Evening').length})}
+ const protectedMember=['/dashboard','/dashboard/workouts','/dashboard/attendance','/dashboard/membership','/dashboard/schedule','/dashboard/profile','/dashboard/notifications']; if(protectedMember.includes(p)){const u=current(req);if(!u||u.role!=='member'){res.writeHead(302,{Location:'/login'});return res.end()}}
+ if(p.startsWith('/admin/dashboard')){const u=current(req);if(!u||u.role!=='admin'){res.writeHead(302,{Location:'/admin/login'});return res.end()}}
+ return page(req,res);
+});
+function publicUser(u){const {password,...safe}=u;return safe} function login(res,u){const token=crypto.randomBytes(32).toString('hex');sessions.set(token,{userId:u.id});res.writeHead(200,{'Content-Type':'application/json','Set-Cookie':`rome_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400`});res.end(JSON.stringify({user:publicUser(u),redirect:u.role==='admin'?'/admin/dashboard':'/dashboard'}));}
+load().then(d=>{db=d;server.listen(PORT,()=>console.log(`ROME Fitness running on http://localhost:${PORT}`))});
