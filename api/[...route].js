@@ -12,7 +12,10 @@ function json(res, status, value, headers = {}) { res.status(status).setHeader('
 function clear(res) { res.setHeader('Set-Cookie', 'rome_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0'); return res.status(204).end(); }
 
 module.exports = (req, res) => {
-  const route = Array.isArray(req.query.route) ? req.query.route.join('/') : req.query.route || '';
+  // Vercel rewrites may omit the catch-all query parameter. The original URL is
+  // always available, so prefer it for stable API routing in production.
+  const fromUrl = new URL(req.url, 'https://rome-fitness.local').pathname.replace(/^\/api\//, '');
+  const route = fromUrl || (Array.isArray(req.query.route) ? req.query.route.join('/') : req.query.route || '');
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (route === 'me' && req.method === 'GET') return json(res, 200, { user: session(req) });
   if (route === 'logout' && req.method === 'POST') return clear(res);
